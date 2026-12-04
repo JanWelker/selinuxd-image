@@ -26,7 +26,7 @@ env:
   # renovate: datasource=git-refs depName=https://github.com/containers/selinuxd currentValue=main
   SELINUXD_COMMIT: 6bd301111e8f151e1bf5931cb46a6e50c34b42c8
   # renovate: datasource=github-releases depName=sigstore/cosign
-  COSIGN_VERSION: v3.1.3
+  COSIGN_VERSION: v3.1.6
 
 jobs:
   build:
