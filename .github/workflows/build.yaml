@@ -1,0 +1,124 @@
+---
+# Builds upstream selinuxd's el9 image from the pinned commit, unchanged, on
+# a fresh UBI 9 base every week and for every change here. upstream stopped
+# publishing it to quay.io in 2023 (containers/selinuxd#167). Nothing is
+# tagged before the smoke test and the Trivy gate pass; the image is signed
+# with cosign.
+name: Build
+
+"on":
+  schedule:
+    - cron: "17 4 * * 1"
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/janwelker/selinuxd-el9
+  # renovate: datasource=git-refs depName=https://github.com/containers/selinuxd currentValue=main
+  SELINUXD_COMMIT: 6bd301111e8f151e1bf5931cb46a6e50c34b42c8
+  # renovate: datasource=github-releases depName=sigstore/cosign
+  COSIGN_VERSION: v3.1.3
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      # Keyless cosign signatures.
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: containers/selinuxd
+          ref: ${{ env.SELINUXD_COMMIT }}
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        if: github.event_name != 'pull_request'
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: sigstore/cosign-installer@6f9f17788090df1f26f669e9d70d6ae9567deba6 # v4.1.2
+        if: github.event_name != 'pull_request'
+        with:
+          cosign-release: ${{ env.COSIGN_VERSION }}
+
+      # No cache and a fresh pull: the weekly build exists to pick up the
+      # base image's package fixes. A pull request builds into the runner only.
+      - name: Build
+        id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: images/el9/Dockerfile
+          platforms: linux/amd64
+          pull: true
+          no-cache: true
+          outputs: ${{ github.event_name == 'pull_request' && 'type=docker,name=selinuxd-el9:pr' || format('type=image,name={0},push-by-digest=true,name-canonical=true,push=true', env.IMAGE) }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/containers/selinuxd
+            org.opencontainers.image.revision=${{ env.SELINUXD_COMMIT }}
+          provenance: ${{ github.event_name != 'pull_request' && 'mode=max' || 'false' }}
+          sbom: ${{ github.event_name != 'pull_request' }}
+
+      - name: Reference
+        id: ref
+        env:
+          EVENT: ${{ github.event_name }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            echo "ref=selinuxd-el9:pr" >> "$GITHUB_OUTPUT"
+          else
+            echo "ref=${IMAGE}@${DIGEST}" >> "$GITHUB_OUTPUT"
+          fi
+
+      # The operator runs selinuxdctl and, through it, semodule.
+      - name: Smoke test
+        env:
+          REF: ${{ steps.ref.outputs.ref }}
+        run: |
+          docker run --rm "$REF" --help | grep -F daemon
+          docker run --rm --entrypoint semodule "$REF" --help >/dev/null
+          docker run --rm --entrypoint ls "$REF" /usr/share/selinuxd/templates | grep -F base_container.cil
+
+      # Blocks the tag: a fixable CRITICAL means the base or upstream moved
+      # and a rebuild or a newer commit is due.
+      - name: Trivy gate, fixable CRITICAL
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          image-ref: ${{ steps.ref.outputs.ref }}
+          severity: CRITICAL
+          ignore-unfixed: true
+          exit-code: "1"
+          format: table
+
+      - name: Tag and sign
+        if: github.event_name != 'pull_request'
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          dated="el9-$(date -u +%Y%m%d)-${SELINUXD_COMMIT::7}"
+          docker buildx imagetools create -t "${IMAGE}:el9" -t "${IMAGE}:${dated}" "${IMAGE}@${DIGEST}"
+          tagged="$(docker buildx imagetools inspect "${IMAGE}:el9" --format '{{json .Manifest}}' | jq -r .digest)"
+          if [ "$tagged" != "$DIGEST" ]; then
+            echo "${IMAGE}:el9 is ${tagged}, expected ${DIGEST}" >&2
+            exit 1
+          fi
+          cosign sign --yes "${IMAGE}@${DIGEST}"
+          {
+            echo "| Tag | Digest |"
+            echo "| --- | --- |"
+            echo "| \`${IMAGE}:${dated}\` | \`${DIGEST}\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
